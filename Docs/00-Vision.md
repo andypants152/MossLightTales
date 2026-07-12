@@ -70,5 +70,8 @@ At your side is a **Mossling**, a small native creature that senses what you can
 
 ## Open Questions
 
-- **Scope of first playable.** Suggested: one biome, one dungeon, three spells, one Mossling
-  sense — enough to feel the whole loop once.
+- **Scope of first playable.** Suggested: one biome, one dungeon, three spells — wizard and
+  world only, enough to feel the loop once. **Mossling systems are deferred** (decided
+  2026-07-12): the companion and the app link wait until the core tale stands on its own.
+  Their design stays in [03-Mossling-Companion](03-Mossling-Companion.md) and
+  [05-App-Connection](05-App-Connection.md), but nothing near-term implements them.
