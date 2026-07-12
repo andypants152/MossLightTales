@@ -17,6 +17,9 @@ The game is currently in design. Start with the vision, then read in order:
 
 ## Status
 
-- Design phase. Engine decided: **custom Swift + Metal renderer**, built in this Xcode project —
-  rationale in [Vision](Docs/00-Vision.md). Next milestone: a look prototype (one lit diorama,
-  one pixel-art wizard, linger that blooms moss).
+- Prototyping on a **custom Swift + Metal renderer** in this Xcode project — rationale in
+  [Vision](Docs/00-Vision.md). The look prototype (lit diorama, pixel-art wizard, linger that
+  blooms moss) is done and has grown into a first-pass **Hearthgrove**: hearth fire, wizard
+  tower, lantern path, and waystone circle, all primitive meshes awaiting real art.
+- Run it: macOS scheme in Xcode, or see `.claude/skills/run-app/`. WASD to walk, click or
+  Space to cast.

@@ -79,6 +79,36 @@ final class Renderer: NSObject, MTKViewDelegate {
         var age: Float
     }
 
+    private struct PropBatch {
+        let vertexBuffer: MTLBuffer
+        let vertexCount: Int
+        let instanceBuffer: MTLBuffer
+        let instanceCount: Int
+    }
+
+    private struct GroveLight {
+        var pos: SIMD3<Float>
+        var color: SIMD3<Float>
+        var intensity: Float
+        var flicker: Float
+        var rate: Float
+    }
+
+    private struct GroveGlow {
+        var pos: SIMD3<Float>
+        var size: Float
+        var color: SIMD3<Float>
+        var strength: Float
+    }
+
+    private struct GroveScene {
+        var cubes: [PropInstance] = []
+        var monoliths: [PropInstance] = []
+        var roofs: [PropInstance] = []
+        var lights: [GroveLight] = []
+        var glows: [GroveGlow] = []
+    }
+
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let input: InputState
@@ -92,10 +122,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let depthNoWrite: MTLDepthStencilState
 
     private let groundVB: MTLBuffer
-    private let cubeVB: MTLBuffer
-    private let cubeVertexCount: Int
-    private let propBuf: MTLBuffer
-    private let propCount: Int
+    private let propBatches: [PropBatch]
+    private let staticLights: [GroveLight]
+    private let staticGlows: [GroveGlow]
     private let wizardTex: MTLTexture
     private var lingerTex: [MTLTexture] = []
     private var lingerSrc = 0
@@ -108,13 +137,19 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var camTarget = SIMD3<Float>(0, 0, 1.5)
     private var projectiles: [Projectile] = []
     private var flashes: [Flash] = []
-    private var pendingSplats: [SIMD4<Float>] = [] // xy = world xz, z = radius, w = strength
+    // xy = world xz, z = radius, w = strength. Seeded so the grove wakes up mossy:
+    // the hearth's heart, the tower door, and the waystone circle bloom on launch.
+    private var pendingSplats: [SIMD4<Float>] = [
+        SIMD4<Float>(0, -0.5, 1.6, 1.0),
+        SIMD4<Float>(1.2, 0.4, 1.1, 0.9), SIMD4<Float>(-1.3, 0.2, 1.0, 0.9),
+        SIMD4<Float>(0.4, -1.7, 1.1, 0.9), SIMD4<Float>(-0.9, -1.5, 0.9, 0.85),
+        SIMD4<Float>(-3.9, -3.1, 1.3, 0.95),
+        SIMD4<Float>(5.8, -4.0, 1.7, 0.95),
+    ]
     private var time: Float = 0
     private var lastTime: CFTimeInterval = 0
     private var aspect: Float = 16.0 / 9.0
     private var lastViewProj = matrix_identity_float4x4
-
-    private static let lanternPos = SIMD3<Float>(4.4, 1.9, 2.0)
 
     init?(view: MTKView, input: InputState) {
         guard let device = view.device,
@@ -178,15 +213,23 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let groundVB = device.makeBuffer(bytes: g, length: MemoryLayout<SIMD3<Float>>.stride * g.count) else { return nil }
         self.groundVB = groundVB
 
-        let cube = Renderer.cubeVertices()
-        cubeVertexCount = cube.count
-        guard let cubeVB = device.makeBuffer(bytes: cube, length: MemoryLayout<PropVertex>.stride * cube.count) else { return nil }
-        self.cubeVB = cubeVB
-
-        let props = Renderer.makeScene()
-        propCount = props.count
-        guard let propBuf = device.makeBuffer(bytes: props, length: MemoryLayout<PropInstance>.stride * props.count) else { return nil }
-        self.propBuf = propBuf
+        let scene = Renderer.makeScene()
+        let meshes: [(mesh: [PropVertex], instances: [PropInstance])] = [
+            (Renderer.prismVertices(bottomW: 1, bottomD: 1, topW: 1, topD: 1), scene.cubes),
+            (Renderer.prismVertices(bottomW: 1, bottomD: 1, topW: 0.62, topD: 0.72), scene.monoliths),
+            (Renderer.prismVertices(bottomW: 1, bottomD: 1, topW: 0.08, topD: 0.08), scene.roofs),
+        ]
+        var batches: [PropBatch] = []
+        for (mesh, instances) in meshes where !instances.isEmpty {
+            guard let vb = device.makeBuffer(bytes: mesh, length: MemoryLayout<PropVertex>.stride * mesh.count),
+                  let ib = device.makeBuffer(bytes: instances, length: MemoryLayout<PropInstance>.stride * instances.count)
+            else { return nil }
+            batches.append(PropBatch(vertexBuffer: vb, vertexCount: mesh.count,
+                                     instanceBuffer: ib, instanceCount: instances.count))
+        }
+        propBatches = batches
+        staticLights = scene.lights
+        staticGlows = scene.glows
 
         // Linger ping-pong textures, zero-initialized.
         let lingerDesc = MTLTextureDescriptor.texture2DDescriptor(
@@ -208,27 +251,23 @@ final class Renderer: NSObject, MTKViewDelegate {
 
     // MARK: Scene construction
 
-    private static func cubeVertices() -> [PropVertex] {
-        // 6 faces * 2 triangles, unit cube centered at origin.
+    // Tapered prism with its base on y=0 and unit height; top/bottom footprints differ
+    // so instanced scaling preserves the taper. A cube is prism(1,1,1,1).
+    private static func prismVertices(bottomW: Float, bottomD: Float, topW: Float, topD: Float) -> [PropVertex] {
         var verts: [PropVertex] = []
-        let faces: [(n: SIMD3<Float>, u: SIMD3<Float>, v: SIMD3<Float>)] = [
-            ([0, 0, 1], [1, 0, 0], [0, 1, 0]),
-            ([0, 0, -1], [-1, 0, 0], [0, 1, 0]),
-            ([1, 0, 0], [0, 0, -1], [0, 1, 0]),
-            ([-1, 0, 0], [0, 0, 1], [0, 1, 0]),
-            ([0, 1, 0], [1, 0, 0], [0, 0, -1]),
-            ([0, -1, 0], [1, 0, 0], [0, 0, 1]),
-        ]
-        for f in faces {
-            let c = f.n * 0.5
-            let corners = [
-                c - f.u * 0.5 - f.v * 0.5, c + f.u * 0.5 - f.v * 0.5,
-                c + f.u * 0.5 + f.v * 0.5, c - f.u * 0.5 + f.v * 0.5,
-            ]
-            for i in [0, 1, 2, 0, 2, 3] {
-                verts.append(PropVertex(position: corners[i], normal: f.n))
+        func quad(_ bl: SIMD3<Float>, _ br: SIMD3<Float>, _ tr: SIMD3<Float>, _ tl: SIMD3<Float>) {
+            let n = simd_normalize(simd_cross(br - bl, tl - bl))
+            for p in [bl, br, tr, bl, tr, tl] {
+                verts.append(PropVertex(position: p, normal: n))
             }
         }
+        let bw = bottomW / 2, bd = bottomD / 2, tw = topW / 2, td = topD / 2
+        quad([-bw, 0, bd], [bw, 0, bd], [tw, 1, td], [-tw, 1, td])       // +z
+        quad([bw, 0, -bd], [-bw, 0, -bd], [-tw, 1, -td], [tw, 1, -td])  // -z
+        quad([bw, 0, bd], [bw, 0, -bd], [tw, 1, -td], [tw, 1, td])      // +x
+        quad([-bw, 0, -bd], [-bw, 0, bd], [-tw, 1, td], [-tw, 1, -td])  // -x
+        quad([-tw, 1, td], [tw, 1, td], [tw, 1, -td], [-tw, 1, -td])    // top
+        quad([-bw, 0, -bd], [bw, 0, -bd], [bw, 0, bd], [-bw, 0, bd])    // bottom
         return verts
     }
 
@@ -245,34 +284,72 @@ final class Renderer: NSObject, MTKViewDelegate {
         return m
     }
 
-    private static func makeScene() -> [PropInstance] {
-        var props: [PropInstance] = []
-        // Ring of standing stones around a clearing.
-        let ringCenter = SIMD3<Float>(0, 0, -1)
+    // First pass of the Hearthgrove: the wizard's home base. All prism meshes have
+    // their base at y=0, so translate.y places props on the ground directly.
+    private static func makeScene() -> GroveScene {
+        var scene = GroveScene()
+        func cube(_ t: SIMD3<Float>, _ s: SIMD3<Float>, _ rot: Float, _ c: SIMD3<Float>) {
+            scene.cubes.append(PropInstance(model: model(translate: t, scale: s, rotateY: rot),
+                                            color: SIMD4<Float>(c.x, c.y, c.z, 1)))
+        }
+
+        // --- The wizard's tower (northwest): stacked, slightly twisted segments ---
+        let tower = SIMD3<Float>(-5.2, 0, -3.8)
+        cube(tower, [1.9, 1.7, 1.9], 0.10, [0.40, 0.38, 0.44])
+        cube(tower + [0, 1.7, 0], [1.65, 1.45, 1.65], 0.24, [0.37, 0.35, 0.42])
+        cube(tower + [0, 3.15, 0], [1.4, 1.2, 1.4], 0.05, [0.39, 0.37, 0.43])
+        scene.roofs.append(PropInstance(
+            model: model(translate: tower + [0, 4.35, 0], scale: [1.8, 1.3, 1.8], rotateY: 0.15),
+            color: SIMD4<Float>(0.24, 0.20, 0.36, 1)))
+        cube([-4.22, 0, -3.55], [0.14, 1.05, 0.55], 0.10, [0.34, 0.25, 0.17]) // door faces the hearth
+        scene.glows.append(GroveGlow(pos: [-4.15, 2.55, -3.5], size: 0.55,
+                                     color: [1.0, 0.78, 0.5], strength: 0.6)) // lit window
+        scene.lights.append(GroveLight(pos: [-4.1, 2.55, -3.5], color: [1.0, 0.72, 0.45],
+                                       intensity: 1.0, flicker: 0.08, rate: 5))
+
+        // --- The hearth (center): stone ring around a fire ---
+        let hearth = SIMD3<Float>(0, 0, -0.5)
+        for i in 0..<6 {
+            let a = Float(i) * .pi / 3 + 0.2
+            cube(hearth + [cos(a) * 0.9, 0, sin(a) * 0.9],
+                 [0.34, 0.24 + 0.06 * Float(i % 2), 0.34], a, [0.38, 0.36, 0.40])
+        }
+        scene.glows.append(GroveGlow(pos: hearth + [0, 0.45, 0], size: 1.7,
+                                     color: [1.0, 0.6, 0.32], strength: 0.55))
+        scene.glows.append(GroveGlow(pos: hearth + [0, 0.4, 0], size: 0.8,
+                                     color: [1.0, 0.78, 0.45], strength: 0.85))
+        scene.lights.append(GroveLight(pos: hearth + [0, 0.6, 0], color: [1.0, 0.55, 0.3],
+                                       intensity: 2.3, flicker: 0.4, rate: 11))
+
+        // --- Waystone circle (northeast): departure point for expeditions ---
+        let waystones = SIMD3<Float>(5.8, 0, -4.0)
         let stoneSpecs: [(angle: Float, h: Float, w: Float)] = [
-            (0.15, 2.8, 1.0), (1.02, 2.2, 0.85), (1.95, 3.0, 1.1), (2.75, 2.0, 0.75),
-            (3.65, 2.6, 0.95), (4.55, 2.3, 0.8), (5.45, 2.9, 1.05),
+            (0.3, 2.9, 0.8), (1.55, 1.9, 0.6), (2.8, 2.2, 0.7), (4.05, 1.8, 0.6), (5.3, 2.1, 0.65),
         ]
         for (i, s) in stoneSpecs.enumerated() {
-            let r: Float = 6.0 + (i % 2 == 0 ? 0.3 : -0.25)
-            let pos = ringCenter + SIMD3<Float>(cos(s.angle) * r, s.h / 2, sin(s.angle) * r)
-            let tint = 0.42 + Float(i % 3) * 0.035
-            props.append(PropInstance(
-                model: model(translate: pos, scale: [s.w, s.h, 0.6], rotateY: s.angle + 0.3),
+            let pos = waystones + SIMD3<Float>(cos(s.angle) * 2.3, 0, sin(s.angle) * 2.3)
+            let tint: Float = i == 0 ? 0.50 : 0.42 + Float(i % 3) * 0.03
+            scene.monoliths.append(PropInstance(
+                model: model(translate: pos, scale: [s.w, s.h, 0.55], rotateY: s.angle + .pi / 2),
                 color: SIMD4<Float>(tint, tint + 0.04, tint + 0.13, 1)))
         }
-        // A fallen slab and a central altar.
-        props.append(PropInstance(
-            model: model(translate: [-3.4, 0.25, 3.0], scale: [2.4, 0.5, 1.3], rotateY: 0.45),
-            color: SIMD4<Float>(0.40, 0.44, 0.54, 1)))
-        props.append(PropInstance(
-            model: model(translate: [0, 0.45, -1], scale: [1.5, 0.9, 1.0], rotateY: 0.1),
-            color: SIMD4<Float>(0.46, 0.49, 0.58, 1)))
-        // Lantern post.
-        props.append(PropInstance(
-            model: model(translate: [lanternPos.x, 0.8, lanternPos.z], scale: [0.16, 1.6, 0.16], rotateY: 0),
-            color: SIMD4<Float>(0.36, 0.27, 0.18, 1)))
-        return props
+
+        // --- Lantern path from the grove's edge toward the waystones ---
+        for (i, spot) in [SIMD2<Float>(1.6, 2.6), SIMD2<Float>(3.4, 0.9), SIMD2<Float>(4.9, -1.6)].enumerated() {
+            cube([spot.x, 0, spot.y], [0.13, 1.5, 0.13], 0, [0.36, 0.27, 0.18])
+            scene.glows.append(GroveGlow(pos: [spot.x, 1.62, spot.y], size: 0.7,
+                                         color: [1.0, 0.75, 0.45], strength: 0.5))
+            scene.lights.append(GroveLight(pos: [spot.x, 1.62, spot.y], color: [1.0, 0.72, 0.42],
+                                           intensity: 1.05, flicker: 0.07, rate: 6 + Float(i)))
+        }
+
+        // --- Boulders and a fallen slab for texture ---
+        cube([-2.8, 0, 1.8], [0.9, 0.5, 0.7], 0.7, [0.36, 0.38, 0.44])
+        cube([2.2, 0, -3.4], [0.7, 0.45, 0.8], 1.9, [0.36, 0.38, 0.44])
+        cube([-1.5, 0, -4.6], [1.1, 0.6, 0.9], 2.6, [0.34, 0.36, 0.42])
+        cube([-3.0, 0, -1.4], [2.0, 0.4, 1.1], 0.5, [0.40, 0.43, 0.52])
+
+        return scene
     }
 
     // MARK: Math
@@ -408,13 +485,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         // Lights: [pos+intensity, color] pairs.
         var lights: [SIMD4<Float>] = []
         func addLight(_ pos: SIMD3<Float>, _ color: SIMD3<Float>, _ intensity: Float) {
-            guard lights.count < 16 else { return }
+            guard lights.count < 24 else { return } // 12 lights max
             lights.append(SIMD4<Float>(pos.x, pos.y, pos.z, intensity))
             lights.append(SIMD4<Float>(color.x, color.y, color.z, 0))
         }
         let flicker = 0.12 * sin(time * 9) + 0.06 * sin(time * 23 + 1.7)
         addLight(wizardPos + SIMD3<Float>(0.4 * facing, 1.55, 0), [0.62, 1.0, 0.8], 1.9 + flicker)
-        addLight(Renderer.lanternPos, [1.0, 0.72, 0.42], 1.5 + 0.1 * sin(time * 7))
+        for (i, l) in staticLights.enumerated() {
+            addLight(l.pos, l.color, l.intensity + l.flicker * sin(time * l.rate + Float(i) * 1.7))
+        }
         for p in projectiles { addLight(p.pos, [0.45, 1.0, 0.72], 2.2) }
         for f in flashes { addLight(f.pos, [0.5, 1.0, 0.75], 3.2 * (1 - f.age / 0.6)) }
 
@@ -444,7 +523,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         let orbPos = wizardCenter + SIMD3<Float>(0.52 * facing, 0.51, 0)
         addGlow(orbPos, size: 1.0, color: [0.55, 1.0, 0.8], strength: 0.5 + 0.1 * sin(time * 5))
-        addGlow(Renderer.lanternPos + SIMD3<Float>(0, 0.05, 0), size: 0.9, color: [1.0, 0.75, 0.45], strength: 0.5)
+        for (i, g) in staticGlows.enumerated() {
+            addGlow(g.pos, size: g.size, color: g.color,
+                    strength: g.strength * (0.93 + 0.07 * sin(time * 3.1 + Float(i))))
+        }
         for p in projectiles {
             addGlow(p.pos, size: 0.85, color: [0.5, 1.0, 0.75], strength: 0.9)
             addGlow(p.pos, size: 0.35, color: [0.85, 1.0, 0.9], strength: 1.0)
@@ -494,11 +576,15 @@ final class Renderer: NSObject, MTKViewDelegate {
         enc.setFragmentTexture(lingerCurrent, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
 
+        // Props reuse the fragment bindings set for the ground (uniforms, lights, linger).
         enc.setRenderPipelineState(propPipeline)
-        enc.setVertexBuffer(cubeVB, offset: 0, index: 0)
         enc.setVertexBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 1)
-        enc.setVertexBuffer(propBuf, offset: 0, index: 2)
-        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: cubeVertexCount, instanceCount: propCount)
+        for batch in propBatches {
+            enc.setVertexBuffer(batch.vertexBuffer, offset: 0, index: 0)
+            enc.setVertexBuffer(batch.instanceBuffer, offset: 0, index: 2)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0,
+                               vertexCount: batch.vertexCount, instanceCount: batch.instanceCount)
+        }
 
         enc.setRenderPipelineState(cutoutPipeline)
         enc.setVertexBytes(wizardSprite, length: MemoryLayout<SpriteInstance>.stride * wizardSprite.count, index: 0)

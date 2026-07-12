@@ -182,15 +182,28 @@ vertex PropOut propVertex(uint vid [[vertex_id]],
 
 fragment float4 propFragment(PropOut in [[stage_in]],
                              constant Uniforms& u    [[buffer(0)]],
-                             constant float4* lights [[buffer(1)]])
+                             constant float4* lights [[buffer(1)]],
+                             texture2d<float> linger [[texture(0)]])
 {
+    constexpr sampler smp(address::clamp_to_edge, filter::linear);
     float3 base = in.color.rgb;
-    // Ancient stones wear mossy caps.
-    if (in.normal.y > 0.5) {
+    // Low stones wear mossy caps; tall tops (tower segments, roofs) stay bare so
+    // an unlit dark cap doesn't make them read as hollow boxes.
+    if (in.normal.y > 0.5 && in.worldPos.y < 1.2) {
         base = mix(base, float3(0.14, 0.36, 0.17), 0.4);
     }
+
+    // Where ground moss has bloomed, it creeps up nearby prop bases.
+    float2 cell = floor(in.worldPos.xz * 8.0) / 8.0;
+    float2 uv = (cell + 0.0625 + kWorldHalf) / (kWorldHalf * 2.0);
+    float4 lv = linger.sample(smp, uv);
+    float creep = step(hash21(cell + 4.2) * 0.85 + 0.1, lv.g) * saturate(1.0 - in.worldPos.y / 0.55);
+    base = mix(base, float3(0.13, 0.35, 0.16), creep * 0.85);
+
     uint lightCount = uint(u.wizardPos.w);
     float3 lit = base * (kAmbient + applyLights(in.worldPos, in.normal, lights, lightCount));
+    // Nearby linger casts a faint glow onto prop bases.
+    lit += float3(0.35, 0.9, 0.6) * lv.r * saturate(1.0 - in.worldPos.y / 0.5) * 0.35;
     return float4(applyFog(lit, in.worldPos, u.cameraPosTime.xyz), 1);
 }
 
