@@ -51,6 +51,55 @@ final class Renderer: NSObject, MTKViewDelegate {
         var cameraPosTime: SIMD4<Float>
         var cameraRight: SIMD4<Float>
         var wizardPos: SIMD4<Float>
+        var sunDir: SIMD4<Float>   // xyz = direction sunlight travels, w = nightness
+        var sunColor: SIMD4<Float> // rgb premultiplied by intensity
+        var ambient: SIMD4<Float>
+        var fogColor: SIMD4<Float>
+    }
+
+    // One in-game day, and where in it the app wakes up (late afternoon,
+    // so the first minute shows sunset and the lanterns taking over).
+    static let dayCycleSeconds: Float = 120
+    static let dayStartPhase: Float = 0.40
+
+    struct DayLight {
+        var sunDir: SIMD3<Float>
+        var sunColor: SIMD3<Float>
+        var ambient: SIMD3<Float>
+        var fogColor: SIMD3<Float>
+        var nightness: Float
+        var groveLightsOn: Float // lanterns/hearth/window fade in at dusk
+    }
+
+    static func dayLight(atTime time: Float) -> DayLight {
+        let t = (dayStartPhase + time / dayCycleSeconds).truncatingRemainder(dividingBy: 1)
+        let elevation = sin(t * 2 * .pi) // >0 while the sun is up (t in 0..0.5)
+
+        func smooth(_ a: Float, _ b: Float, _ x: Float) -> Float {
+            let k = min(max((x - a) / (b - a), 0), 1)
+            return k * k * (3 - 2 * k)
+        }
+        let day = smooth(0.25, 0.55, elevation)
+        let night = 1 - smooth(-0.25, -0.02, elevation)
+        let dusk = max(0, 1 - day - night) // horizon band: covers both dusk and dawn
+
+        func blend(_ d: SIMD3<Float>, _ k: SIMD3<Float>, _ n: SIMD3<Float>) -> SIMD3<Float> {
+            d * day + k * dusk + n * night
+        }
+        // Sun travels east -> west, tilted slightly south so faces catch it.
+        let phi = .pi * min(max(t / 0.5, 0), 1)
+        let sunPos = simd_normalize(SIMD3<Float>(cos(phi), max(sin(phi), 0.02) * 0.95, -0.35))
+        let tint = simd_mix(SIMD3<Float>(1.0, 0.50, 0.30), SIMD3<Float>(1.0, 0.95, 0.85),
+                            SIMD3<Float>(repeating: day))
+        let intensity = 1.2 * min(max(elevation * 3.5, 0), 1)
+
+        return DayLight(
+            sunDir: -sunPos,
+            sunColor: tint * intensity,
+            ambient: blend([0.46, 0.49, 0.53], [0.26, 0.18, 0.20], [0.085, 0.105, 0.17]),
+            fogColor: blend([0.55, 0.64, 0.76], [0.42, 0.23, 0.20], [0.016, 0.024, 0.05]),
+            nightness: night,
+            groveLightsOn: 1 - day * 0.85)
     }
 
     struct PropVertex {
@@ -489,10 +538,17 @@ final class Renderer: NSObject, MTKViewDelegate {
             lights.append(SIMD4<Float>(pos.x, pos.y, pos.z, intensity))
             lights.append(SIMD4<Float>(color.x, color.y, color.z, 0))
         }
+        let sky = Renderer.dayLight(atTime: time)
+        view.clearColor = MTLClearColor(red: Double(sky.fogColor.x),
+                                        green: Double(sky.fogColor.y),
+                                        blue: Double(sky.fogColor.z), alpha: 1)
+
         let flicker = 0.12 * sin(time * 9) + 0.06 * sin(time * 23 + 1.7)
-        addLight(wizardPos + SIMD3<Float>(0.4 * facing, 1.55, 0), [0.62, 1.0, 0.8], 1.9 + flicker)
+        addLight(wizardPos + SIMD3<Float>(0.4 * facing, 1.55, 0), [0.62, 1.0, 0.8],
+                 (1.9 + flicker) * (0.25 + 0.75 * sky.groveLightsOn))
         for (i, l) in staticLights.enumerated() {
-            addLight(l.pos, l.color, l.intensity + l.flicker * sin(time * l.rate + Float(i) * 1.7))
+            let intensity = l.intensity + l.flicker * sin(time * l.rate + Float(i) * 1.7)
+            addLight(l.pos, l.color, intensity * sky.groveLightsOn)
         }
         for p in projectiles { addLight(p.pos, [0.45, 1.0, 0.72], 2.2) }
         for f in flashes { addLight(f.pos, [0.5, 1.0, 0.75], 3.2 * (1 - f.age / 0.6)) }
@@ -501,7 +557,11 @@ final class Renderer: NSObject, MTKViewDelegate {
             viewProj: lastViewProj,
             cameraPosTime: SIMD4<Float>(eye.x, eye.y, eye.z, time),
             cameraRight: SIMD4<Float>(right.x, right.y, right.z, 0),
-            wizardPos: SIMD4<Float>(wizardPos.x, wizardPos.y, wizardPos.z, Float(lights.count / 2)))
+            wizardPos: SIMD4<Float>(wizardPos.x, wizardPos.y, wizardPos.z, Float(lights.count / 2)),
+            sunDir: SIMD4<Float>(sky.sunDir.x, sky.sunDir.y, sky.sunDir.z, sky.nightness),
+            sunColor: SIMD4<Float>(sky.sunColor.x, sky.sunColor.y, sky.sunColor.z, 0),
+            ambient: SIMD4<Float>(sky.ambient.x, sky.ambient.y, sky.ambient.z, 0),
+            fogColor: SIMD4<Float>(sky.fogColor.x, sky.fogColor.y, sky.fogColor.z, 0))
 
         // Sprites
         let h: Float = 1.9
@@ -522,10 +582,11 @@ final class Renderer: NSObject, MTKViewDelegate {
                 color: SIMD4<Float>(color.x, color.y, color.z, strength)))
         }
         let orbPos = wizardCenter + SIMD3<Float>(0.52 * facing, 0.51, 0)
-        addGlow(orbPos, size: 1.0, color: [0.55, 1.0, 0.8], strength: 0.5 + 0.1 * sin(time * 5))
+        addGlow(orbPos, size: 1.0, color: [0.55, 1.0, 0.8],
+                strength: (0.5 + 0.1 * sin(time * 5)) * (0.3 + 0.7 * sky.groveLightsOn))
         for (i, g) in staticGlows.enumerated() {
             addGlow(g.pos, size: g.size, color: g.color,
-                    strength: g.strength * (0.93 + 0.07 * sin(time * 3.1 + Float(i))))
+                    strength: g.strength * (0.93 + 0.07 * sin(time * 3.1 + Float(i))) * sky.groveLightsOn)
         }
         for p in projectiles {
             addGlow(p.pos, size: 0.85, color: [0.5, 1.0, 0.75], strength: 0.9)

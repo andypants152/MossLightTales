@@ -17,6 +17,10 @@ struct Uniforms {
     float4   cameraPosTime;  // xyz = camera position, w = time
     float4   cameraRight;    // xyz = camera right (billboard axis)
     float4   wizardPos;      // xyz = wizard position, w = light count
+    float4   sunDir;         // xyz = direction sunlight travels, w = nightness 0..1
+    float4   sunColor;       // rgb premultiplied by intensity (zero at night)
+    float4   ambient;        // rgb ambient for the current time of day
+    float4   fogColor;       // rgb fog/sky for the current time of day
 };
 
 // ---------------------------------------------------------------------------
@@ -76,13 +80,17 @@ static float3 applyLights(float3 worldPos, float3 normal,
     return sum;
 }
 
-constant float3 kAmbient = float3(0.085, 0.105, 0.17);
-constant float3 kFogColor = float3(0.016, 0.024, 0.05);
-
-static float3 applyFog(float3 color, float3 worldPos, float3 cameraPos)
+static float3 applyFog(float3 color, float3 worldPos, float3 cameraPos, float3 fogColor)
 {
     float fog = saturate((distance(worldPos, cameraPos) - 16.0) / 20.0);
-    return mix(color, kFogColor, fog);
+    return mix(color, fogColor, fog);
+}
+
+static float3 sceneLight(float3 worldPos, float3 normal,
+                         constant Uniforms& u, constant float4* lights)
+{
+    float3 sun = u.sunColor.rgb * saturate(dot(normal, -u.sunDir.xyz));
+    return u.ambient.rgb + sun + applyLights(worldPos, normal, lights, uint(u.wizardPos.w));
 }
 
 static float hash21(float2 p)
@@ -132,15 +140,16 @@ fragment float4 groundFragment(GroundOut in [[stage_in]],
     float3 mossCol = mix(float3(0.10, 0.30, 0.14), float3(0.15, 0.42, 0.18), hash21(cell + 9.1));
     float3 base = mix(dirt, mossCol, mossMask);
 
-    uint lightCount = uint(u.wizardPos.w);
-    float3 lit = base * (kAmbient + applyLights(in.worldPos, float3(0, 1, 0), lights, lightCount));
+    float3 lit = base * sceneLight(in.worldPos, float3(0, 1, 0), u, lights);
 
-    // Linger is emissive: the wizard's light history glows softly.
+    // Linger is emissive: the wizard's light history glows softly — and mosslight
+    // is nocturnal, so it burns brightest in the dark.
+    float nocturnal = 0.35 + 0.65 * u.sunDir.w;
     float pulse = 0.55 + 0.08 * sin(u.cameraPosTime.w * 3.0 + in.worldPos.x + in.worldPos.z);
-    float3 glow = float3(0.35, 0.9, 0.6) * lv.r * pulse;
-    glow += float3(0.05, 0.22, 0.10) * lv.g * mossMask * 0.5;
+    float3 glow = float3(0.35, 0.9, 0.6) * lv.r * pulse * nocturnal;
+    glow += float3(0.05, 0.22, 0.10) * lv.g * mossMask * 0.5 * nocturnal;
 
-    return float4(applyFog(lit + glow, in.worldPos, u.cameraPosTime.xyz), 1);
+    return float4(applyFog(lit + glow, in.worldPos, u.cameraPosTime.xyz, u.fogColor.rgb), 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -200,11 +209,11 @@ fragment float4 propFragment(PropOut in [[stage_in]],
     float creep = step(hash21(cell + 4.2) * 0.85 + 0.1, lv.g) * saturate(1.0 - in.worldPos.y / 0.55);
     base = mix(base, float3(0.13, 0.35, 0.16), creep * 0.85);
 
-    uint lightCount = uint(u.wizardPos.w);
-    float3 lit = base * (kAmbient + applyLights(in.worldPos, in.normal, lights, lightCount));
-    // Nearby linger casts a faint glow onto prop bases.
-    lit += float3(0.35, 0.9, 0.6) * lv.r * saturate(1.0 - in.worldPos.y / 0.5) * 0.35;
-    return float4(applyFog(lit, in.worldPos, u.cameraPosTime.xyz), 1);
+    float3 lit = base * sceneLight(in.worldPos, in.normal, u, lights);
+    // Nearby linger casts a faint glow onto prop bases (strongest at night).
+    float nocturnal = 0.35 + 0.65 * u.sunDir.w;
+    lit += float3(0.35, 0.9, 0.6) * lv.r * saturate(1.0 - in.worldPos.y / 0.5) * 0.35 * nocturnal;
+    return float4(applyFog(lit, in.worldPos, u.cameraPosTime.xyz, u.fogColor.rgb), 1);
 }
 
 // ---------------------------------------------------------------------------
